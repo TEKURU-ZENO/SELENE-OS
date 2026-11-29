@@ -40,8 +40,11 @@ class Settings(BaseSettings):
     LLM_PROVIDER: LLMProvider = LLMProvider.OPENAI
     OPENAI_API_KEY: Optional[str] = None
     OPENAI_MODEL: str = "gpt-4o"
+    OPENAI_BASE_URL: Optional[str] = None
     ANTHROPIC_API_KEY: Optional[str] = None
     ANTHROPIC_MODEL: str = "claude-sonnet-4-20250514"
+    ANTHROPIC_BASE_URL: Optional[str] = None
+    EVAL_LLM_BACKEND: str = "auto"  # "auto", "live", or "simulation"
 
     # ── Database ─────────────────────────────────────────────────
     DATABASE_URL: str = "sqlite+aiosqlite:///./selene.db"

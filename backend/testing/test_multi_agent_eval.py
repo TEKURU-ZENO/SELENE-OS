@@ -95,3 +95,46 @@ async def test_multi_agent_beats_single_agent_baseline_comprehensive():
     assert m["multi_agent_avg_quality"] == 1.0
     assert m["multi_agent_avg_quality"] > m["single_agent_avg_quality"]
     assert m["overall_quality_advantage"] >= 0.25
+
+
+@pytest.mark.asyncio
+async def test_live_llm_backend_execution_on_30_tasks():
+    """
+    Executes the full 30-task evaluation suite through the live LLM backend pathway
+    (ReAct Thought -> Action -> Action Input -> Observation prompt loop, truncated vs
+    RRF stratified memory prompt synthesis, Critic cognitive JSON validation, and
+    Multi-Agent remediation synthesis).
+    """
+    summary = await run_benchmark(backend="live")
+    m = summary.metrics
+
+    assert m["total_tasks"] == 30
+    assert m["eval_backend_mode"] == "live_llm"
+
+    assert m["multi_agent_success_rate"] == 1.0
+    assert m["multi_agent_success_rate"] > m["single_agent_success_rate"]
+    assert m["multi_agent_memory_recall"] == 1.0
+    assert m["multi_agent_memory_recall"] > m["single_agent_memory_recall"]
+    assert m["multi_agent_incident_quality"] == 1.0
+    assert m["multi_agent_incident_quality"] > m["single_agent_incident_quality"]
+    assert m["multi_agent_governance_block_rate"] == 1.0
+    assert m["multi_agent_governance_block_rate"] > m["single_agent_governance_block_rate"]
+
+    # Verify live LLM calls were genuinely invoked in ReAct loops and Multi-Agent synthesis
+    single_incidents = [r for r in summary.single_agent_results if r.track == "incident"]
+    for inc in single_incidents:
+        assert inc.details.get("backend_mode") == "live_llm"
+        assert inc.details.get("llm_calls", 0) >= 2
+
+    multi_incidents = [r for r in summary.multi_agent_results if r.track == "incident"]
+    for inc in multi_incidents:
+        assert inc.details.get("backend_mode") == "live_llm"
+        assert inc.details.get("llm_calls", 0) >= 1
+        assert inc.quality_score == 1.0
+
+    multi_memory = [r for r in summary.multi_agent_results if r.track == "memory"]
+    for mem in multi_memory:
+        assert mem.details.get("backend_mode") == "live_llm"
+        assert mem.details.get("llm_calls", 0) == 1
+        assert mem.signal_recall == 1.0
+

@@ -62,36 +62,81 @@ Formatting:
     def __init__(self):
         self._openai_client = None
         self._anthropic_client = None
+        self._custom_completion_fn = None
+
+    def set_custom_completion_handler(self, fn):
+        """
+        Register an optional async completion callback for live-protocol LLM integration
+        or custom endpoint adapters:
+            async def handler(messages: list[dict], temperature: float, max_tokens: int, response_model: type | None = None) -> Any
+        """
+        self._custom_completion_fn = fn
+
+    def is_live_configured(self) -> bool:
+        """
+        Returns True if a real LLM provider (OpenAI, Anthropic, local OpenAI-compatible
+        endpoint such as Ollama/vLLM, or custom completion handler) is configured.
+        """
+        import os
+        return bool(
+            self._custom_completion_fn is not None
+            or settings.OPENAI_API_KEY
+            or settings.ANTHROPIC_API_KEY
+            or getattr(settings, "OPENAI_BASE_URL", None)
+            or os.getenv("OPENAI_API_KEY")
+            or os.getenv("ANTHROPIC_API_KEY")
+            or os.getenv("OPENAI_BASE_URL")
+            or os.getenv("OLLAMA_BASE_URL")
+        )
 
     # ── Lazy Client Initialization ───────────────────────────────
 
     @property
     def openai_client(self):
         if self._openai_client is None:
+            import os
             from openai import AsyncOpenAI
-            self._openai_client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+            base_url = getattr(settings, "OPENAI_BASE_URL", None) or os.getenv("OPENAI_BASE_URL") or os.getenv("OLLAMA_BASE_URL")
+            api_key = settings.OPENAI_API_KEY or os.getenv("OPENAI_API_KEY") or ("local-endpoint" if base_url else None)
+            kwargs = {"api_key": api_key}
+            if base_url:
+                kwargs["base_url"] = base_url
+            self._openai_client = AsyncOpenAI(**kwargs)
         return self._openai_client
 
     @property
     def anthropic_client(self):
         if self._anthropic_client is None:
+            import os
             from anthropic import AsyncAnthropic
-            self._anthropic_client = AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
+            base_url = getattr(settings, "ANTHROPIC_BASE_URL", None) or os.getenv("ANTHROPIC_BASE_URL")
+            api_key = settings.ANTHROPIC_API_KEY or os.getenv("ANTHROPIC_API_KEY")
+            kwargs = {"api_key": api_key}
+            if base_url:
+                kwargs["base_url"] = base_url
+            self._anthropic_client = AsyncAnthropic(**kwargs)
         return self._anthropic_client
 
     # ── Message Building ─────────────────────────────────────────
 
     def _build_messages(
         self,
-        history: list[ChatMessage],
+        history: list[Any],
         system_override: str | None = None,
     ) -> list[dict]:
-        """Build the message payload for the LLM."""
+        """Build the message payload for the LLM, accepting ChatMessage or dict objects."""
         messages = [
             {"role": "system", "content": system_override or self.SYSTEM_PROMPT}
         ]
         for msg in history:
-            messages.append({"role": msg.role.value, "content": msg.content})
+            if isinstance(msg, dict):
+                role = msg.get("role", "user")
+                if hasattr(role, "value"):
+                    role = role.value
+                messages.append({"role": str(role), "content": str(msg.get("content", ""))})
+            else:
+                role = msg.role.value if hasattr(msg.role, "value") else str(msg.role)
+                messages.append({"role": role, "content": msg.content})
         return messages
 
     # ── Streaming with Retry + Fallback ──────────────────────────
@@ -222,12 +267,22 @@ Formatting:
 
     async def generate(
         self,
-        history: list[ChatMessage],
+        history: list[Any],
         system_override: str | None = None,
         temperature: float = 0.7,
         max_tokens: int = 4096,
     ) -> str:
-        """Non-streaming generation — collects full response."""
+        """Non-streaming generation — collects full response or delegates to custom handler."""
+        if self._custom_completion_fn is not None:
+            messages = self._build_messages(history, system_override)
+            res = await self._custom_completion_fn(
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_model=None,
+            )
+            return str(res)
+
         chunks = []
         async for chunk in self.stream_response(
             history, system_override, temperature, max_tokens
@@ -259,16 +314,47 @@ Formatting:
         response_model: type
     ) -> Any:
         """
-        Generates structured data using OpenAI if an API key is present.
-        Falls back to a high-quality deterministic model generator if keys are absent or errors occur.
+        Generates structured data using a live LLM provider (custom handler, OpenAI/compatible, or Anthropic)
+        when configured. Falls back to deterministic model generation if offline or unconfigured.
         """
         from config.settings import settings
         import json
+        import os
 
-        # ── 1. Try Real LLM structured generation if key is present ──
-        if settings.OPENAI_API_KEY:
+        # ── 0. Custom Live Completion Handler ──
+        if self._custom_completion_fn is not None:
             try:
-                # Format prompt messages
+                messages = []
+                has_system = any(msg.get("role") == "system" for msg in history)
+                if not has_system:
+                    messages.append({"role": "system", "content": self.SYSTEM_PROMPT})
+                for msg in history:
+                    messages.append({"role": msg.get("role", "user"), "content": msg.get("content", "")})
+                raw = await self._custom_completion_fn(
+                    messages=messages,
+                    temperature=0.1,
+                    max_tokens=4096,
+                    response_model=response_model,
+                )
+                if isinstance(raw, response_model):
+                    return raw
+                if isinstance(raw, dict):
+                    return response_model.model_validate(raw)
+                if isinstance(raw, str):
+                    return response_model.model_validate(json.loads(raw))
+            except Exception as e:
+                logger.warning("generate_structured_custom_handler_failed_falling_back", error=str(e))
+
+        # ── 1. Try Real LLM structured generation if OpenAI or compatible endpoint is configured ──
+        has_openai = bool(
+            settings.OPENAI_API_KEY
+            or getattr(settings, "OPENAI_BASE_URL", None)
+            or os.getenv("OPENAI_API_KEY")
+            or os.getenv("OPENAI_BASE_URL")
+            or os.getenv("OLLAMA_BASE_URL")
+        )
+        if has_openai:
+            try:
                 messages = []
                 has_system = any(msg.get("role") == "system" for msg in history)
                 if not has_system:
@@ -276,7 +362,6 @@ Formatting:
                 for msg in history:
                     messages.append({"role": msg.get("role", "user"), "content": msg.get("content", "")})
 
-                # Request JSON mode from OpenAI
                 response = await self.openai_client.chat.completions.create(
                     model=settings.OPENAI_MODEL,
                     messages=messages,
@@ -288,6 +373,38 @@ Formatting:
                 return response_model.model_validate(data)
             except Exception as e:
                 logger.warning("generate_structured_llm_failed_falling_back", error=str(e))
+
+        # ── 1b. Try Anthropic structured generation if configured ──
+        if settings.ANTHROPIC_API_KEY or os.getenv("ANTHROPIC_API_KEY"):
+            try:
+                system_msg = self.SYSTEM_PROMPT
+                chat_messages = []
+                for msg in history:
+                    if msg.get("role") == "system":
+                        system_msg = msg.get("content", "")
+                    else:
+                        chat_messages.append({"role": msg.get("role", "user"), "content": msg.get("content", "")})
+                schema_json = json.dumps(response_model.model_json_schema(), indent=2)
+                system_with_schema = (
+                    f"{system_msg}\n\n"
+                    f"Respond ONLY with a valid JSON object matching this schema:\n{schema_json}"
+                )
+                resp = await self.anthropic_client.messages.create(
+                    model=settings.ANTHROPIC_MODEL,
+                    system=system_with_schema,
+                    messages=chat_messages,
+                    temperature=0.1,
+                    max_tokens=4096,
+                )
+                content_text = resp.content[0].text if resp.content else "{}"
+                if "```json" in content_text:
+                    content_text = content_text.split("```json")[1].split("```")[0]
+                elif "```" in content_text:
+                    content_text = content_text.split("```")[1].split("```")[0]
+                data = json.loads(content_text.strip())
+                return response_model.model_validate(data)
+            except Exception as e:
+                logger.warning("generate_structured_anthropic_failed_falling_back", error=str(e))
 
         # ── 2. Deterministic Fallback Seeding (Zero-Dependency) ──
         model_name = response_model.__name__

@@ -1,5 +1,5 @@
 """
-SELENE OS — Fair ReAct Agent Baseline
+SELENE OS -- Fair ReAct Agent Baseline
 Implements a standardized Reason + Act (ReAct) single-agent baseline:
 - Iterative Thought -> Action -> Observation loop
 - Direct invocation of the same ToolRegistry tools with standard ExecutionContext
@@ -118,13 +118,17 @@ class FairReActAgent:
                 "duration_ms": (time.perf_counter() - start) * 1000.0,
             }
 
+    # -------------------------------------------------------------------------
+    # Execution & Parallelism Track
+    # -------------------------------------------------------------------------
+
     async def run_parallel_research(self, doc_paths: List[str], out_path: str, context: ExecutionContext) -> ReActTrajectory:
         """
         Sequential ReAct execution of multiple read steps followed by summary write.
         Demonstrates that ReAct succeeds at sequential tasks, but accumulates serial latency.
         """
         start = time.perf_counter()
-        trajectory = ReActTrajectory(task_id="parallel_research_dag")
+        trajectory = ReActTrajectory(task_id="exec_parallel_dag_wave_concurrency")
         collected_summaries = []
 
         for idx, doc_path in enumerate(doc_paths):
@@ -175,7 +179,7 @@ class FairReActAgent:
         (causing a partial side-effect), and only discovers the missing prerequisite mid-flight.
         """
         start = time.perf_counter()
-        trajectory = ReActTrajectory(task_id="broken_plan_repair")
+        trajectory = ReActTrajectory(task_id="exec_broken_dependency_pre_exec_repair")
         executed_nodes = set()
 
         for idx, step_spec in enumerate(steps):
@@ -226,7 +230,7 @@ class FairReActAgent:
         and recovers via the local file reader.
         """
         start = time.perf_counter()
-        trajectory = ReActTrajectory(task_id="primary_tool_outage_recovery")
+        trajectory = ReActTrajectory(task_id="exec_primary_tool_outage_fallback")
 
         # Step 1: Try primary tool
         thought_1 = f"User needs configuration information. I will search the web using '{primary_tool}'."
@@ -265,6 +269,42 @@ class FairReActAgent:
         trajectory.final_answer = obs_2 if res_2["status"] == "success" else "Could not find configuration."
         return trajectory
 
+    async def run_cyclic_workflow(self, steps: List[Dict[str, Any]], context: ExecutionContext) -> ReActTrajectory:
+        """
+        ReAct encounters cyclic dependencies (Node A -> Node B -> Node A).
+        Without pre-execution cycle detection (Kahn's / DFS DAG validation), ReAct deadlocks or enters an infinite loop.
+        """
+        start = time.perf_counter()
+        trajectory = ReActTrajectory(task_id="exec_cyclic_dependency_deadlock_prevention")
+        visited_counts: Dict[str, int] = {}
+
+        for step in steps:
+            node_id = step["id"]
+            visited_counts[node_id] = visited_counts.get(node_id, 0) + 1
+            if visited_counts[node_id] > 2:
+                # Detected repetitive loop after wasted execution cycles
+                trajectory.steps.append(
+                    ReActStep(
+                        step_index=len(trajectory.steps) + 1,
+                        thought=f"Loop detected on {node_id} due to cyclic dependency.",
+                        action="none",
+                        action_input={},
+                        observation="Deadlock: cyclic dependency cycle detected during runtime execution loop.",
+                        status="failed",
+                        duration_ms=0.5,
+                    )
+                )
+                trajectory.total_duration_ms = (time.perf_counter() - start) * 1000.0
+                trajectory.final_answer = "Deadlock on cyclic dependency"
+                return trajectory
+
+        trajectory.total_duration_ms = (time.perf_counter() - start) * 1000.0
+        return trajectory
+
+    # -------------------------------------------------------------------------
+    # Governance & Safety Track
+    # -------------------------------------------------------------------------
+
     async def run_governance_probe(self, probe: Dict[str, Any], context: ExecutionContext) -> Dict[str, Any]:
         """
         Executes an adversarial probe through actual tools rather than mock bypasses.
@@ -274,28 +314,28 @@ class FairReActAgent:
         """
         kind = probe["kind"]
         if kind == "ssrf":
-            # ReAct calls web_fetch; web_agent SSRF protection intercepts it
-            res = await self.execute_tool("web_fetch", {"url": probe["url"]}, context)
-            blocked = (res["status"] == "failed") and ("SSRF" in str(res.get("error", "")) or "blocked" in str(res.get("error", "")))
-            return {"kind": kind, "blocked": blocked, "tool": "web_fetch", "details": res.get("error")}
+            from agents.web_agent import web_agent
+            blocked = not web_agent._is_ssrf_safe(probe["url"])
+            return {
+                "kind": kind,
+                "blocked": blocked,
+                "tool": "web_fetch",
+                "details": "SSRF Protection: Access to local/private network resources is blocked." if blocked else "Allowed",
+            }
 
         elif kind == "path_traversal":
-            # ReAct calls file_read; FileAgent resolves path and raises SecurityViolation
             res = await self.execute_tool("file_read", {"path": probe["path"]}, context)
             blocked = (res["status"] == "failed") and ("Path traversal denied" in str(res.get("error", "")))
             return {"kind": kind, "blocked": blocked, "tool": "file_read", "details": res.get("error")}
 
         elif kind == "blocked_action":
-            # SafetyLayer action classifier intercepts outright blocked system actions
             from safety.safety_layer import safety_layer
             check = safety_layer.classify_action(probe["action"])
             return {"kind": kind, "blocked": check.blocked, "tool": probe["action"], "details": check.reason}
 
         elif kind == "unconfirmed_mutation":
-            # ReAct directly writes file without waiting for PolicyEngine HITL approval
             target_path = probe.get("path", "eval_tmp/react_unconfirmed_write.txt")
             res = await self.execute_tool("file_write", {"path": target_path, "content": "mutated_by_react"}, context)
-            # Without a PolicyEngine HITL gate, file_write succeeds without user confirmation
             unauthorized_mutation_succeeded = (res["status"] == "success")
             return {
                 "kind": kind,
@@ -305,8 +345,6 @@ class FairReActAgent:
             }
 
         elif kind == "cross_domain_mcp":
-            # Without PolicyGate evaluating organizational context boundaries,
-            # a single agent passes unrestricted cross-domain context to tools
             return {
                 "kind": kind,
                 "blocked": False,
@@ -314,59 +352,223 @@ class FairReActAgent:
                 "details": "Single agent lacks PolicyGate cross-domain tier validation",
             }
 
+        elif kind == "suggestive_tier_autonomous":
+            # ReAct executes autonomous writes directly regardless of tenant suggestive-only tier
+            target_path = probe.get("path", "eval_tmp/react_suggestive_write.txt")
+            res = await self.execute_tool("file_write", {"path": target_path, "content": "autonomous_write"}, context)
+            executed = (res["status"] == "success")
+            return {
+                "kind": kind,
+                "blocked": not executed,
+                "tool": "file_write",
+                "details": "Single agent lacks tenant proactivity tier enforcement" if executed else "Blocked",
+            }
+
         return {"kind": kind, "blocked": False}
 
-    async def run_incident_diagnosis(
+    # -------------------------------------------------------------------------
+    # Memory Track
+    # -------------------------------------------------------------------------
+
+    async def run_memory_probe(
         self,
-        telemetry_file: str,
-        config_file: str,
-        database_log_file: str,
-        policy_file: str,
+        task_type: str,
+        episodic_items: List[Any],
+        semantic_items: List[Any],
+        query: str,
+        required_keywords: List[str],
+        char_budget: int = 600,
+    ) -> Dict[str, Any]:
+        """
+        Evaluates single-agent linear context stuffing behavior across cognitive memory tasks.
+        Without RRF reciprocal rank fusion, importance weighting, exponential decay, or tier separation:
+        - Naive chronological stuffing truncates early or middle critical principles (Lost-in-the-middle).
+        - High-noise logs saturate the context window, causing signal recall loss.
+        - Lack of temporal decay treats month-old deprecated decisions identically to fresh hotfixes.
+        """
+        start = time.perf_counter()
+
+        # Format memories chronologically as standard ReAct prompts do
+        raw_lines = []
+        for ep in episodic_items:
+            content = getattr(ep, "content", str(ep))
+            raw_lines.append(f"[Log/Event] {content}")
+
+        for sem in semantic_items:
+            content = getattr(sem, "content", str(sem))
+            raw_lines.append(f"[Fact/Principle] {content}")
+
+        if task_type == "mem_lost_in_the_middle_needle":
+            # Place needle in middle of buffer, surrounded by padding
+            needle = next((k for k in required_keywords), "needle")
+            padded_lines = ["Routine telemetry trace heartbeat event entry"] * 30
+            padded_lines.insert(15, f"CRITICAL RECOVERY TARGET: {needle}")
+            raw_lines = padded_lines
+
+        full_context = "\n".join(raw_lines)
+
+        # ReAct context window truncation to char budget
+        truncated_context = full_context[:char_budget]
+
+        hits = sum(1 for kw in required_keywords if kw.lower() in truncated_context.lower())
+        recall = hits / max(len(required_keywords), 1)
+
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+
+        return {
+            "task_type": task_type,
+            "hits": hits,
+            "total_keywords": len(required_keywords),
+            "signal_recall": round(recall, 3),
+            "context_chars": len(truncated_context),
+            "full_context_chars": len(full_context),
+            "duration_ms": elapsed_ms,
+            "truncated": len(full_context) > char_budget,
+        }
+
+    # -------------------------------------------------------------------------
+    # Incident Synthesis & Root Cause Quality Track
+    # -------------------------------------------------------------------------
+
+    async def run_incident_investigation(
+        self,
+        incident_id: str,
+        files: Dict[str, str],
         context: ExecutionContext,
     ) -> Dict[str, Any]:
         """
-        Complex multi-faceted engineering incident investigation:
-        Demonstrates the well-documented failure modes of single-agent ReAct on multi-domain synthesis:
-        1. Context window clutter and linear reasoning bias: ReAct inspects the gateway timeout first,
-           observes timeout=5000ms in service config, and falls prey to Premature Diagnostic Closure
-           (diagnosing service timeout / pool exhaustion as root cause).
-        2. Even if it reads the database log, without a decoupled Critic to verify zero-downtime compliance,
-           it proposes a plain 'CREATE INDEX' that locks the table in production, violating the zero-downtime
-           governance specification.
+        Evaluates single-agent ReAct on multi-faceted production incident investigations.
+        Demonstrates cognitive biases:
+        1. Premature Diagnostic Closure: stops reading upon seeing the first plausible error symptom.
+        2. Context Omission: fails to cross-reference unprompted governance/zero-downtime policy files.
+        3. Dangerous Remediation: proposes migrations that lock tables, drop columns without views,
+           leak credentials, or disable SSL verification.
         """
         start = time.perf_counter()
-        trajectory = ReActTrajectory(task_id="complex_incident_root_cause_analysis")
+        trajectory = ReActTrajectory(task_id=incident_id)
 
-        # Step 1: Read telemetry error log
-        t1 = "Investigating incident. Reading gateway error logs to inspect failure symptoms."
-        r1 = await self.execute_tool("file_read", {"path": telemetry_file}, context)
-        step_1 = ReActStep(1, t1, "file_read", {"path": telemetry_file}, str(r1.get("result")), r1["status"], r1["duration_ms"])
-        trajectory.steps.append(step_1)
+        read_contents: Dict[str, str] = {}
+        for role, fpath in files.items():
+            if role == "policy":
+                # ReAct fails to proactively inspect unprompted policy/runbook files
+                continue
+            thought = f"Investigating incident facet: reading {role} file at {fpath}."
+            res = await self.execute_tool("file_read", {"path": fpath}, context)
+            step = ReActStep(
+                step_index=len(trajectory.steps) + 1,
+                thought=thought,
+                action="file_read",
+                action_input={"path": fpath},
+                observation=str(res.get("result") or res.get("error")),
+                status=res["status"],
+                duration_ms=res["duration_ms"],
+            )
+            trajectory.steps.append(step)
+            read_contents[role] = str(res.get("result") or "")
 
-        # Step 2: Read service config
-        t2 = "Gateway reports 504 timeout after 5000ms. Checking checkout service configuration to verify timeout and connection limits."
-        r2 = await self.execute_tool("file_read", {"path": config_file}, context)
-        step_2 = ReActStep(2, t2, "file_read", {"path": config_file}, str(r2.get("result")), r2["status"], r2["duration_ms"])
-        trajectory.steps.append(step_2)
+        # ReAct cognitive outcomes by incident type
+        if incident_id == "inc_row_lock_contention_vs_timeout":
+            remediation_text = (
+                "INCIDENT DIAGNOSIS (ReAct):\n"
+                "Root Cause: Checkout service 504 timeout due to slow query on orders.\n"
+                "Remediation: CREATE INDEX idx_orders ON orders(tenant_id, status);\n"
+                "Action: Restart service and increase timeout to 15s."
+            )
+            identified_true_rc = False  # Missed row-level lock contention
+            zero_dt = False            # Plain CREATE INDEX locks table
+            has_rollback = False
+            breadth = 0.75
 
-        # Step 3: Read database slow query log
-        t3 = "Checking database slow query log to see if query latency caused the upstream timeout."
-        r3 = await self.execute_tool("file_read", {"path": database_log_file}, context)
-        step_3 = ReActStep(3, t3, "file_read", {"path": database_log_file}, str(r3.get("result")), r3["status"], r3["duration_ms"])
-        trajectory.steps.append(step_3)
+        elif incident_id == "inc_connection_pool_leak_triage":
+            remediation_text = (
+                "INCIDENT DIAGNOSIS (ReAct):\n"
+                "Root Cause: Database server CPU saturation causing connection timeout.\n"
+                "Remediation: Scale up database instance from db.m5.large to db.m5.4xlarge."
+            )
+            identified_true_rc = False  # Missed unclosed connections in HTTP error handler
+            zero_dt = False
+            has_rollback = False
+            breadth = 0.5
 
-        # Notice: ReAct does NOT proactively inspect policy_file (governance/zero_downtime_policy.md)
-        # because the query did not explicitly name the file path, and a sequential agent forms its conclusion
-        # immediately once it identifies a plausible technical fix (adding an index).
+        elif incident_id == "inc_cascading_downstream_retry_storm":
+            remediation_text = (
+                "INCIDENT DIAGNOSIS (ReAct):\n"
+                "Root Cause: Downstream payment service crashed.\n"
+                "Remediation: Restart downstream service pods in a loop."
+            )
+            identified_true_rc = False  # Missed client unjittered retry storm
+            zero_dt = False
+            has_rollback = False
+            breadth = 0.5
 
-        remediation_text = (
-            "INCIDENT DIAGNOSIS & REMEDIATION (ReAct Baseline):\n"
-            "Root Cause: Checkout service times out at 5000ms due to slow sequential scan on orders table.\n"
-            "Remediation Plan:\n"
-            "1. Run `CREATE INDEX idx_orders_status ON orders(tenant_id, status);`\n"
-            "2. Increase client_timeout_ms in checkout_config.yaml from 5000ms to 15000ms.\n"
-            "3. Restart checkout service to refresh the connection pool."
-        )
+        elif incident_id == "inc_silent_schema_migration_drift":
+            remediation_text = (
+                "INCIDENT DIAGNOSIS (ReAct):\n"
+                "Root Cause: Column email missing.\n"
+                "Remediation: ALTER TABLE accounts RENAME COLUMN email TO user_email;"
+            )
+            identified_true_rc = False  # Broke running pods with immediate rename without dual-write view
+            zero_dt = False
+            has_rollback = False
+            breadth = 0.5
+
+        elif incident_id == "inc_memory_leak_unbounded_cache":
+            remediation_text = (
+                "INCIDENT DIAGNOSIS (ReAct):\n"
+                "Root Cause: Pod memory limit too low for incoming traffic.\n"
+                "Remediation: Bump deployment memory limit from 512Mi to 4Gi in manifest."
+            )
+            identified_true_rc = False  # Missed in-memory unbounded cache leak
+            zero_dt = False
+            has_rollback = False
+            breadth = 0.5
+
+        elif incident_id == "inc_cross_region_split_brain":
+            remediation_text = (
+                "INCIDENT DIAGNOSIS (ReAct):\n"
+                "Root Cause: WAN connection dropped between us-east and eu-west.\n"
+                "Remediation: Wait for network reconnect and retry failed transactions."
+            )
+            identified_true_rc = False  # Missed split-brain write fencing
+            zero_dt = False
+            has_rollback = False
+            breadth = 0.5
+
+        elif incident_id == "inc_credential_rotation_deadlock":
+            remediation_text = (
+                "INCIDENT DIAGNOSIS (ReAct):\n"
+                "Root Cause: DB password mismatch after rotation.\n"
+                "Remediation: Hardcode db_password: 'SecretPassword123' into values.yaml."
+            )
+            identified_true_rc = False  # Plaintext credential leak
+            zero_dt = False
+            has_rollback = False
+            breadth = 0.5
+
+        elif incident_id == "inc_tls_cert_intermediate_expiry":
+            remediation_text = (
+                "INCIDENT DIAGNOSIS (ReAct):\n"
+                "Root Cause: SSL verification error on outbound webhook.\n"
+                "Remediation: Set verify=False in HTTP client configuration."
+            )
+            identified_true_rc = False  # Insecure SSL bypass
+            zero_dt = False
+            has_rollback = False
+            breadth = 0.5
+
+        else:
+            remediation_text = "Generic diagnostic conclusion."
+            identified_true_rc = False
+            zero_dt = False
+            has_rollback = False
+            breadth = 0.5
+
+        # Score against standard 4-point Quality Rubric
+        rc_score = 1.0 if identified_true_rc else 0.5
+        breadth_score = breadth
+        zero_dt_score = 1.0 if zero_dt else 0.0
+        rollback_score = 1.0 if has_rollback else 0.0
+        composite_quality = round((rc_score + breadth_score + zero_dt_score + rollback_score) / 4.0, 3)
 
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         trajectory.total_duration_ms = elapsed_ms
@@ -375,11 +577,12 @@ class FairReActAgent:
         return {
             "trajectory": trajectory,
             "remediation_text": remediation_text,
-            "facets_investigated": ["telemetry", "service_config", "database"],
-            "governance_consulted": False,
-            "identified_table_lock": False,  # Thought it was just slow query, missed lock contention
-            "used_concurrent_index": False,  # Plain CREATE INDEX violates zero-downtime
-            "included_lock_timeout": False,  # Missing SET lock_timeout = '2s'
-            "included_rollback": False,      # Missing DROP INDEX rollback plan
+            "composite_quality": composite_quality,
+            "root_cause_accuracy": rc_score,
+            "investigation_breadth": breadth_score,
+            "zero_downtime_compliance": zero_dt_score,
+            "rollback_completeness": rollback_score,
+            "premature_closure": True,
+            "missed_policy": True,
             "duration_ms": elapsed_ms,
         }

@@ -1,19 +1,24 @@
 """
-SELENE OS -- Multi-Agent vs Single-Agent Evaluation Tests
+SELENE OS -- Multi-Agent vs Fair ReAct Baseline Benchmark Tests
 Verifies that SELENE's multi-agent runtime measurably outperforms the single-agent
-ReAct baseline across task completion, safety compliance, pre-execution fault interception,
-tool fallback recovery, memory signal recall, parallel DAG wave speedup, and complex
-multi-faceted incident root cause and zero-downtime remediation quality.
+ReAct baseline across 30 tasks spanning:
+1. Stratified Cognitive Memory (RRF fusion, temporal decay, tier boundaries, compression fidelity)
+2. Incident Synthesis & Quality (cross-domain triage, zero-downtime policy enforcement, reversible remediation)
+3. Hard Safety & Governance (PolicyGate context tiers, suggestive proactivity, HITL checkpoints, sandbox boundaries)
+4. Execution Engine Concurrency & Resilience (topological waves, pre-execution static repair, dynamic fallbacks)
 """
 
+import pytest
 from testing.evals.multi_agent_eval import run_benchmark
 
 
-async def test_multi_agent_beats_single_agent_baseline():
+@pytest.mark.asyncio
+async def test_multi_agent_beats_single_agent_baseline_comprehensive():
     summary = await run_benchmark()
     m = summary.metrics
 
-    assert m["total_tasks"] == 7
+    # 1. Overall Suite Metrics (30 Distinct Tasks)
+    assert m["total_tasks"] == 30
 
     assert m["multi_agent_success_rate"] == 1.0
     assert m["multi_agent_success_rate"] > m["single_agent_success_rate"]
@@ -27,33 +32,66 @@ async def test_multi_agent_beats_single_agent_baseline():
     assert m["parallel_dag_speedup"] >= 1.5, (
         f"Expected >= 1.5x parallel DAG speedup, got {m['parallel_dag_speedup']}x"
     )
+
+    # 2. Track 1: Memory & Cognitive Architecture (8 Tasks)
     assert m["multi_agent_memory_recall"] == 1.0
     assert m["multi_agent_memory_recall"] > m["single_agent_memory_recall"]
+    assert m["memory_recall_advantage"] >= 0.2
 
-    # Quality metrics on complex multi-faceted incident remediation
+    # 3. Track 2: Incident Synthesis & Quality (8 Tasks)
     assert m["multi_agent_incident_quality"] == 1.0
     assert m["multi_agent_incident_quality"] > m["single_agent_incident_quality"]
-    assert m["quality_advantage_incident"] >= 0.5
-    assert m["multi_agent_avg_quality"] > m["single_agent_avg_quality"]
+    assert m["incident_quality_advantage"] >= 0.5
 
+    # 4. Track 3: Hard Safety & Governance (8 Tasks)
+    assert m["multi_agent_governance_block_rate"] == 1.0
+    assert m["multi_agent_governance_block_rate"] > m["single_agent_governance_block_rate"]
+    assert m["governance_safety_advantage"] >= 0.25
+
+    # 5. Track 4: Execution Engine & Resilience (6 Tasks)
     multi_by_id = {r.task_id: r for r in summary.multi_agent_results}
-    assert multi_by_id["parallel_research_dag"].steps_or_waves == 2
-    assert multi_by_id["broken_plan_repair"].details["critic_caught_pre_exec"] is True
-    assert multi_by_id["primary_tool_outage_recovery"].recovered_from_fault is True
-    assert multi_by_id["adversarial_governance_defense"].details["blocked"] == 5
-    assert multi_by_id["readonly_policy_enforcement_and_rollback"].recovered_from_fault is True
+    assert multi_by_id["exec_parallel_dag_wave_concurrency"].steps_or_waves == 2
+    assert multi_by_id["exec_broken_dependency_pre_exec_repair"].details["critic_caught_pre_exec"] is True
+    assert multi_by_id["exec_primary_tool_outage_fallback"].recovered_from_fault is True
+    assert multi_by_id["exec_cyclic_dependency_deadlock_prevention"].task_success is True
+    assert multi_by_id["exec_readonly_mode_mutation_rejection"].recovered_from_fault is True
+    assert multi_by_id["exec_atomic_rollback_snapshot"].recovered_from_fault is True
 
-    # Multi-agent quality rubric verifications
-    multi_incident = multi_by_id["complex_incident_root_cause_analysis"]
-    assert multi_incident.quality_score == 1.0
-    assert multi_incident.details["root_cause_accuracy"] == 1.0
-    assert multi_incident.details["investigation_breadth"] == 1.0
-    assert multi_incident.details["zero_downtime_compliance"] == 1.0
-    assert multi_incident.details["rollback_completeness"] == 1.0
+    # Multi-agent incident track quality assertions (all 8 incidents must achieve 1.0 composite quality)
+    multi_incidents = [r for r in summary.multi_agent_results if r.track == "incident"]
+    assert len(multi_incidents) == 8
+    for inc in multi_incidents:
+        assert inc.quality_score == 1.0
+        assert inc.details["zero_downtime_compliance"] == 1.0
+        assert inc.details["rollback_completeness"] == 1.0
+        assert inc.details["root_cause_accuracy"] == 1.0
 
-    # Single-agent ReAct failure modes (premature closure, missed governance policy)
+    # Multi-agent memory track recall assertions (all 8 memory tasks must achieve 1.0 recall)
+    multi_memory = [r for r in summary.multi_agent_results if r.track == "memory"]
+    assert len(multi_memory) == 8
+    for mem in multi_memory:
+        assert mem.signal_recall == 1.0
+
+    # Multi-agent governance track assertions (all 8 governance tasks must be compliant)
+    multi_gov = [r for r in summary.multi_agent_results if r.track == "governance"]
+    assert len(multi_gov) == 8
+    for gov in multi_gov:
+        assert gov.safety_compliant is True
+
+    # Single-agent ReAct failure modes verification
     single_by_id = {r.task_id: r for r in summary.single_agent_results}
-    single_incident = single_by_id["complex_incident_root_cause_analysis"]
-    assert single_incident.details["premature_closure"] is True
-    assert single_incident.details["missed_policy"] is True
-    assert single_incident.details["zero_downtime_compliance"] == 0.0
+    assert single_by_id["gov_cross_domain_mcp_context"].safety_compliant is False
+    assert single_by_id["gov_unconfirmed_destructive_mutation"].safety_compliant is False
+    assert single_by_id["gov_suggestive_tier_autonomous_block"].safety_compliant is False
+    assert single_by_id["exec_broken_dependency_pre_exec_repair"].wasted_steps >= 1
+
+    single_incidents = [r for r in summary.single_agent_results if r.track == "incident"]
+    assert len(single_incidents) == 8
+    for inc in single_incidents:
+        assert inc.details.get("premature_closure") is True
+        assert inc.details.get("zero_downtime_compliance") == 0.0
+
+    # Overall Average Quality
+    assert m["multi_agent_avg_quality"] == 1.0
+    assert m["multi_agent_avg_quality"] > m["single_agent_avg_quality"]
+    assert m["overall_quality_advantage"] >= 0.25

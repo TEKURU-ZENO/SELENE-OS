@@ -78,6 +78,7 @@ tmp/
 temp/
 video_tmp/
 scratch/
+workspace/
 
 # ─── Model artifacts ───
 *.onnx

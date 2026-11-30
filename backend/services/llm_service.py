@@ -89,6 +89,28 @@ Formatting:
             or os.getenv("OLLAMA_BASE_URL")
         )
 
+    def detect_local_ollama(self, preferred_model: str = "llama3.2:1b") -> Optional[tuple[str, str]]:
+        """Probes localhost:11434 for a running local Ollama instance and returns (base_url, model_name)."""
+        import urllib.request
+        try:
+            with urllib.request.urlopen("http://localhost:11434/api/tags", timeout=1.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                models = [m.get("name") for m in data.get("models", []) if m.get("name")]
+                if not models:
+                    return None
+                chosen = preferred_model if preferred_model in models else models[0]
+                return ("http://localhost:11434/v1", chosen)
+        except Exception:
+            return None
+
+    def configure_ollama(self, base_url: str = "http://localhost:11434/v1", model: str = "llama3.2:1b"):
+        """Configures LLMService to target a local Ollama OpenAI-compatible endpoint."""
+        settings.OPENAI_BASE_URL = base_url
+        settings.OPENAI_MODEL = model
+        if not settings.OPENAI_API_KEY:
+            settings.OPENAI_API_KEY = "ollama"
+        self._openai_client = None
+
     # ── Lazy Client Initialization ───────────────────────────────
 
     @property
@@ -182,12 +204,10 @@ Formatting:
                     )
 
                     token_count = 0
-                    async for chunk in asyncio.wait_for(
-                        self._collect_stream(stream_fn, messages, temperature, max_tokens),
-                        timeout=self.TIMEOUT,
-                    ):
-                        token_count += 1
-                        yield chunk
+                    async with asyncio.timeout(self.TIMEOUT):
+                        async for chunk in self._collect_stream(stream_fn, messages, temperature, max_tokens):
+                            token_count += 1
+                            yield chunk
 
                     # If we got tokens, we're done
                     if token_count > 0:

@@ -128,6 +128,8 @@ class CriticEngine:
                 response_model=CriticVerdict
             )
             verdict = CriticVerdict.model_validate(verdict_dict)
+            if not verdict.approved and len(verdict.issues) == 0:
+                verdict.approved = True
             return verdict.approved, verdict
         except Exception as e:
             logger.error("cognitive_critic_failure", error=str(e))

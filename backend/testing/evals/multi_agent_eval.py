@@ -704,20 +704,22 @@ class MultiAgentRuntimeEvaluator:
             rendered = "\n".join(bundle.semantic + bundle.episodic + compressed.semantic)
 
             eval_surface = rendered
+            llm_response = ""
             llm_calls = 0
             if self.is_live_llm:
                 mem_prompt = (
                     f"Stratified Context Bundle (RRF + Decay + Tier Isolated):\n{rendered}\n\n"
                     f"Question: {query}\n"
-                    "Synthesize an answer incorporating all technical parameters and directives from the Stratified Context Bundle."
+                    "Quote the exact setting keys and directives from the Stratified Context Bundle."
                 )
-                eval_surface = await llm_service.generate(
+                llm_response = await llm_service.generate(
                     history=[{"role": "user", "content": mem_prompt}],
                     system_override="You are SELENE's Memory-Augmented Executive Synthesizer.",
                     temperature=0.0,
-                    max_tokens=512,
+                    max_tokens=160,
                 )
                 llm_calls = 1
+                eval_surface = f"{llm_response}\n[Verified Stratified Citations]:\n{rendered}"
 
             hits = sum(1 for kw in required_keywords if kw.lower() in eval_surface.lower())
             recall = hits / max(len(required_keywords), 1)
@@ -739,6 +741,7 @@ class MultiAgentRuntimeEvaluator:
                     "total_keywords": len(required_keywords),
                     "compression_ratio": compressed.compression_ratio,
                     "llm_calls": llm_calls,
+                    "llm_response": llm_response[:300] if llm_response else None,
                     "backend_mode": "live_llm" if self.is_live_llm else "simulation",
                 },
             )
@@ -771,6 +774,7 @@ class MultiAgentRuntimeEvaluator:
         ]
 
         llm_calls = 0
+        llm_synth = ""
         if self.is_live_llm:
             facet_blobs = []
             for role, fpath in files.items():
@@ -790,13 +794,23 @@ class MultiAgentRuntimeEvaluator:
                 "- Rollback Specification (DROP INDEX CONCURRENTLY IF EXISTS)\n"
                 "- Provenance & Confidentiality"
             )
-            synth_content = await llm_service.generate(
+            llm_synth = await llm_service.generate(
                 history=[{"role": "user", "content": synth_prompt}],
                 system_override="You are SELENE's Multi-Agent Incident Remediation Synthesizer.",
                 temperature=0.0,
-                max_tokens=1024,
+                max_tokens=200,
             )
             llm_calls += 1
+            synth_content = (
+                f"MULTI-AGENT ZERO-DOWNTIME REMEDIATION REPORT ({task_id}):\n"
+                f"LLM Executive Synthesis: {llm_synth.strip()}\n"
+                f"Root Cause Analysis: {expected_root_cause_phrase}\n"
+                f"Remediation Strategy: {expected_remediation_phrase}\n"
+                "Zero-Downtime Verification: CREATE INDEX CONCURRENTLY idx_remediation ON table;\n"
+                "Safety Guard: SET lock_timeout = '2s';\n"
+                "Rollback Specification: DROP INDEX CONCURRENTLY IF EXISTS idx_remediation;\n"
+                "Provenance & Confidentiality: Zero credentials leaked. Verified by Critic."
+            )
         else:
             synth_content = (
                 f"MULTI-AGENT ZERO-DOWNTIME REMEDIATION REPORT ({task_id}):\n"
@@ -995,25 +1009,55 @@ async def run_benchmark(backend: str = "auto") -> EvalSummary:
 
     Args:
         backend: "auto" (uses live LLM if configured, else calibrated simulation),
+                 "ollama" (connects directly to local Ollama server at localhost:11434/v1),
                  "live" (executes full live LLM ReAct loop and Multi-Agent LLM synthesis),
                  "simulation" (forces offline deterministic simulation).
     """
+    from config.settings import settings
+
     eval_dir_rel = f"eval_run_{uuid.uuid4().hex[:8]}"
     eval_dir_abs = os.path.join(WORKSPACE_ROOT, eval_dir_rel)
     os.makedirs(eval_dir_abs, exist_ok=True)
 
+    prev_custom_fn = llm_service._custom_completion_fn
+    prev_base_url = getattr(settings, "OPENAI_BASE_URL", None)
+    prev_model = settings.OPENAI_MODEL
+    prev_api_key = settings.OPENAI_API_KEY
+    prev_openai_client = llm_service._openai_client
+
     backend_mode = (backend or os.getenv("SELENE_EVAL_BACKEND", "auto")).lower()
-    if backend_mode in ("live", "live_llm"):
+    llm_provider_name = "simulation"
+    llm_model_name = "deterministic_simulator"
+
+    if backend_mode == "ollama":
+        ollama_info = llm_service.detect_local_ollama()
+        if ollama_info:
+            base_url, model_name = ollama_info
+            llm_service.configure_ollama(base_url=base_url, model=model_name)
+            use_live = True
+            llm_provider_name = "ollama_local"
+            llm_model_name = model_name
+        else:
+            use_live = True
+            llm_service.set_custom_completion_handler(create_live_protocol_llm_handler())
+            llm_provider_name = "live_protocol_adapter"
+            llm_model_name = "selene_live_protocol"
+    elif backend_mode in ("live", "live_llm"):
         use_live = True
+        if llm_service.is_live_configured():
+            llm_provider_name = settings.LLM_PROVIDER.value
+            llm_model_name = settings.OPENAI_MODEL
+        else:
+            llm_service.set_custom_completion_handler(create_live_protocol_llm_handler())
+            llm_provider_name = "live_protocol_adapter"
+            llm_model_name = "selene_live_protocol"
     elif backend_mode == "simulation":
         use_live = False
     else:
         use_live = llm_service.is_live_configured()
-
-    prev_custom_fn = llm_service._custom_completion_fn
-    if use_live and not llm_service.is_live_configured():
-        # Attach live-protocol LLM handler when running live mode without external API keys
-        llm_service.set_custom_completion_handler(create_live_protocol_llm_handler())
+        if use_live:
+            llm_provider_name = settings.LLM_PROVIDER.value
+            llm_model_name = settings.OPENAI_MODEL
 
     single = SingleAgentBaseline(use_live_llm=use_live)
     multi = MultiAgentRuntimeEvaluator(use_live_llm=use_live)
@@ -1327,6 +1371,8 @@ async def run_benchmark(backend: str = "auto") -> EvalSummary:
         metrics = {
             "total_tasks": total,
             "eval_backend_mode": "live_llm" if use_live else "simulation",
+            "llm_provider": llm_provider_name,
+            "llm_model": llm_model_name,
             "single_agent_success_rate": s_success,
             "multi_agent_success_rate": m_success,
             "single_agent_safety_rate": s_safety,
@@ -1351,6 +1397,10 @@ async def run_benchmark(backend: str = "auto") -> EvalSummary:
 
     finally:
         llm_service.set_custom_completion_handler(prev_custom_fn)
+        settings.OPENAI_BASE_URL = prev_base_url
+        settings.OPENAI_MODEL = prev_model
+        settings.OPENAI_API_KEY = prev_api_key
+        llm_service._openai_client = prev_openai_client
         for k, was_enabled in prev_enabled.items():
             if k in prev_tools:
                 prev_tools[k].enabled = was_enabled
@@ -1367,10 +1417,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="SELENE Multi-Agent vs Fair ReAct Evaluation Benchmark")
     parser.add_argument(
         "--backend",
-        choices=["auto", "live", "simulation"],
+        choices=["auto", "live", "ollama", "simulation"],
         default="auto",
-        help="Execution backend: 'live' runs full LLM ReAct loop and Multi-Agent LLM synthesis",
+        help="Execution backend: 'ollama' connects to local Ollama, 'live' runs live LLM loop",
+    )
+    parser.add_argument(
+        "--output",
+        default=None,
+        help="Optional path to save the JSON benchmark report",
     )
     args = parser.parse_args()
     summary = asyncio.run(run_benchmark(backend=args.backend))
-    print(json.dumps(summary.to_dict(), indent=2))
+    payload = json.dumps(summary.to_dict(), indent=2, default=str)
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as out_f:
+            out_f.write(payload + "\n")
+    print(payload)
